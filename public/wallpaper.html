@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mineradio Wallpaper</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:transparent;font-family:'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif}
+  #wallpaper-canvas{position:fixed;inset:0;z-index:1}
+  #wallpaper-canvas canvas{display:block;width:100%!important;height:100%!important}
+  #wallpaper-lyric{position:fixed;z-index:2;bottom:clamp(64px,12vh,120px);left:50%;transform:translateX(-50%);text-align:center;width:90%;max-width:900px;pointer-events:none;transition:opacity .6s ease}
+  #wallpaper-lyric .text{font-size:clamp(22px,3.2vw,48px);font-weight:700;letter-spacing:.04em;line-height:1.3;color:rgba(255,255,255,.88);text-shadow:0 0 40px rgba(0,245,212,.3),0 0 80px rgba(0,245,212,.15);transition:all .45s cubic-bezier(.16,1,.3,1)}
+  #wallpaper-lyric .text .char{display:inline-block;transition:all .35s cubic-bezier(.16,1,.3,1)}
+  #wallpaper-lyric .meta{font-size:clamp(11px,1.2vw,16px);color:rgba(255,255,255,.4);margin-top:12px;letter-spacing:.1em;text-shadow:0 0 20px rgba(0,0,0,.5)}
+  #wallpaper-status{position:fixed;z-index:2;top:20px;right:24px;font-size:11px;color:rgba(255,255,255,.18);letter-spacing:.06em;pointer-events:none;text-align:right;line-height:1.5}
+  #wallpaper-status .dot{display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px;vertical-align:middle}
+  #wallpaper-status .dot.on{background:#00f5d4;box-shadow:0 0 12px rgba(0,245,212,.5)}
+  #wallpaper-status .dot.off{background:rgba(255,255,255,.12)}
+  #wallpaper-status .connected{color:rgba(0,245,212,.35)}
+  #wallpaper-status .disconnected{color:rgba(255,255,255,.12)}
+</style>
+</head>
+<body>
+<div id="wallpaper-canvas"></div>
+<div id="wallpaper-lyric"><div class="text" id="lyric-text">Mineradio</div><div class="meta" id="lyric-meta"></div></div>
+<div id="wallpaper-status"><span class="dot off" id="status-dot"></span><span id="status-text">等待连接</span></div>
+
+<script src="vendor/three.r128.min.js"></script>
+<script>
+// ============================================================
+//  Wallpaper Engine 壁纸页面 — 方案 C
+//  通过 BroadcastChannel 与主 Mineradio 窗口通信
+//  可选使用 Wallpaper Engine API (wallpaper 全局对象)
+// ============================================================
+
+// ---- 常量 ----
+var PARTICLE_COUNT = 6000;
+var FLOAT_PARTICLE_COUNT = 200;
+
+// ---- Channel ----
+var channel = new BroadcastChannel('mineradio-wallpaper');
+var connected = false;
+var lastConnectTime = 0;
+
+// ---- 壁纸状态 ----
+var wpState = {
+  playing: false,
+  songName: '',
+  artist: '',
+  lyric: '',
+  lyricProgress: 0,
+  bass: 0,
+  mid: 0,
+  treble: 0,
+  beat: 0,
+  energy: 0,
+  tintColor: '#9db8cf',
+  coverUrl: '',
+};
+
+// ---- Wallpaper Engine API ----
+var hasWallpaperAPI = typeof wallpaper !== 'undefined';
+var weAudioBuffer = new Float32Array(64);
+var weAudioHistory = [];
+
+function initWallpaperEngineAPI() {
+  if (!hasWallpaperAPI) return;
+  try {
+    wallpaper.onMouseMove(function(x, y) {
+      uniforms.uMouseXY.value.set(x * 2 - 1, -(y * 2 - 1));
+      uniforms.uMouseActive.value = 1;
+    });
+    wallpaper.onMouseLeave(function() {
+      uniforms.uMouseActive.value = 0;
+    });
+    // Audio listener
+    if (wallpaper.audioListener) {
+      wallpaper.audioListener.setVolume(function(arr) {
+        weAudioBuffer = arr;
+        analyzeWebAudio(arr);
+      });
+    }
+    console.log('[Wallpaper] WE API 已连接');
+  } catch(e) {
+    console.warn('[Wallpaper] WE API 初始化失败:', e.message);
+    hasWallpaperAPI = false;
+  }
+}
+
+function analyzeWebAudio(arr) {
+  if (!arr || !arr.length) return;
+  var len = arr.length;
+  var bass = 0, mid = 0, treble = 0;
+  var bassCount = Math.floor(len * 0.15);
+  var midCount = Math.floor(len * 0.45);
+  for (var i = 0; i < bassCount; i++) bass += Math.abs(arr[i]);
+  for (var i = bassCount; i < bassCount + midCount; i++) mid += Math.abs(arr[i]);
+  for (var i = bassCount + midCount; i < len; i++) treble += Math.abs(arr[i]);
+  wpState.bass = Math.min(1, bass / bassCount * 3);
+  wpState.mid = Math.min(1, mid / midCount * 2.2);
+  wpState.treble = Math.min(1, treble / (len - bassCount - midCount) * 2.5);
+
+  // Beat detection
+  var energy = wpState.bass + wpState.mid * 0.4 + wpState.treble * 0.2;
+  weAudioHistory.push(energy);
+  if (weAudioHistory.length > 43) weAudioHistory.shift();
+  var avg = weAudioHistory.reduce(function(a,b){return a+b}, 0) / weAudioHistory.length;
+  wpState.beat = Math.max(0, (energy - avg * 1.6) * 2.5);
+  wpState.energy = energy;
+}
+
+// ---- BroadcastChannel 通信 ----
+channel.onmessage = function(e) {
+  var data = e.data;
+  if (!data || !data.type) return;
+  connected = true;
+  lastConnectTime = Date.now();
+  updateStatusUI(true);
+
+  switch (data.type) {
+    case 'state':
+      wpState.playing = data.playing;
+      wpState.songName = data.songName || '';
+      wpState.artist = data.artist || '';
+      wpState.bass = data.bass || 0;
+      wpState.mid = data.mid || 0;
+      wpState.treble = data.treble || 0;
+      wpState.beat = data.beat || 0;
+      wpState.energy = data.energy || 0;
+      wpState.tintColor = data.tintColor || '#9db8cf';
+      updateLyricMeta();
+      break;
+
+    case 'lyric':
+      wpState.lyric = data.text || '';
+      wpState.lyricProgress = data.progress || 0;
+      updateLyricText();
+      break;
+
+    case 'cover':
+      wpState.coverUrl = data.url || '';
+      loadCoverTexture(wpState.coverUrl);
+      break;
+
+    case 'ping':
+      channel.postMessage({ type: 'pong' });
+      break;
+  }
+};
+
+// ---- 连接看门狗 ----
+setInterval(function() {
+  if (!connected && Date.now() - lastConnectTime > 5000) {
+    lastConnectTime = Date.now();
+    channel.postMessage({ type: 'ping' });
+  }
+  if (connected && Date.now() - lastConnectTime > 8000) {
+    connected = false;
+    updateStatusUI(false);
+  }
+}, 3000);
+
+// ---- UI 更新 ----
+function updateStatusUI(on) {
+  var dot = document.getElementById('status-dot');
+  var text = document.getElementById('status-text');
+  if (dot) {
+    dot.className = 'dot ' + (on ? 'on' : 'off');
+    dot.parentElement.className = on ? 'connected' : 'disconnected';
+  }
+  if (text) text.textContent = on ? 'Mineradio 已连接' : '未连接';
+}
+
+function updateLyricText() {
+  var el = document.getElementById('lyric-text');
+  if (!el) return;
+  var text = wpState.lyric || (wpState.playing ? '' : 'Mineradio');
+  if (el._lastText !== text) {
+    el._lastText = text;
+    if (text) {
+      el.innerHTML = text.split('').map(function(c){
+        return '<span class="char">' + (c === ' ' ? '&nbsp;' : escHtml(c)) + '</span>';
+      }).join('');
+      // Animate chars with slight stagger
+      var chars = el.querySelectorAll('.char');
+      var progress = wpState.lyricProgress || 0;
+      var reveal = Math.floor(progress * chars.length);
+      chars.forEach(function(ch, i){
+        ch.style.opacity = i < reveal ? '1' : '0.35';
+        ch.style.transform = i < reveal ? 'translateY(0)' : 'translateY(4px)';
+      });
+    } else {
+      el.innerHTML = '';
+    }
+  }
+}
+
+function updateLyricMeta() {
+  var el = document.getElementById('lyric-meta');
+  if (!el) return;
+  if (wpState.songName) {
+    el.textContent = wpState.songName + (wpState.artist ? ' · ' + wpState.artist : '');
+  } else {
+    el.textContent = '';
+  }
+}
+
+// ---- Three.js 场景 ----
+var scene = new THREE.Scene();
+var camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 100);
+camera.position.z = 7;
+camera.position.y = 0.3;
+camera.lookAt(0, 0, 0);
+
+var renderer = new THREE.WebGLRenderer({
+  antialias: false,
+  alpha: true,
+  powerPreference: 'high-performance'
+});
+renderer.setClearColor(0x000000, 0);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+renderer.setSize(innerWidth, innerHeight);
+renderer.domElement.style.background = 'transparent';
+document.getElementById('wallpaper-canvas').appendChild(renderer.domElement);
+
+// ---- Uniforms ----
+var uniforms = {
+  uTime:       { value: 0 },
+  uBass:       { value: 0 },
+  uMid:        { value: 0 },
+  uTreble:     { value: 0 },
+  uBeat:       { value: 0 },
+  uEnergy:     { value: 0 },
+  uTintColor:  { value: new THREE.Color('#9db8cf') },
+  uTintStrength:{ value: 0.6 },
+  uAlpha:      { value: 0 },
+  uCoverTex:   { value: new THREE.Texture() },
+  uHasCover:   { value: 0 },
+  uMouseXY:    { value: new THREE.Vector2(0, 0) },
+  uMouseActive:{ value: 0 },
+  uPixel:      { value: renderer.getPixelRatio() },
+};
+var coverTex = uniforms.uCoverTex.value;
+coverTex.minFilter = THREE.LinearFilter;
+coverTex.magFilter = THREE.LinearFilter;
+
+// ---- 粒子几何 ----
+function buildParticleGeo(count) {
+  var positions = new Float32Array(count * 3);
+  var uvs = new Float32Array(count * 2);
+  var rand = new Float32Array(count);
+  for (var i = 0; i < count; i++) {
+    var theta = Math.random() * Math.PI * 2;
+    var phi = Math.acos(2 * Math.random() - 1);
+    var r = 1.5 + Math.random() * 4.5;
+    positions[i*3]   = r * Math.sin(phi) * Math.cos(theta);
+    positions[i*3+1] = r * Math.cos(phi) * 0.6;
+    positions[i*3+2] = r * Math.sin(phi) * Math.sin(theta);
+    uvs[i*2]   = Math.random();
+    uvs[i*2+1] = Math.random();
+    rand[i] = Math.random();
+  }
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('aUv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('aRand', new THREE.BufferAttribute(rand, 1));
+  return geo;
+}
+
+// ---- 着色器 ----
+var vs = `
+precision highp float;
+uniform float uTime, uBass, uMid, uTreble, uBeat, uEnergy;
+uniform float uTintStrength, uHasCover;
+uniform vec3 uTintColor;
+uniform float uMouseActive;
+uniform vec2 uMouseXY;
+attribute vec2 aUv;
+attribute float aRand;
+varying vec3 vColor;
+varying float vBright, vAlpha;
+
+#define PI 3.14159265359
+
+void main() {
+  vec3 pos = position;
+
+  // 呼吸律动
+  float breathe = sin(uTime * 0.6 + aRand * 6.28) * 0.08;
+  float pulse = 1.0 + uBass * 0.25 + uBeat * 0.35;
+  pos *= (1.0 + breathe * 0.06) * pulse;
+
+  // 低频扭曲
+  float twist = uBass * 0.3 + uBeat * 0.4;
+  float angle = twist * sin(uTime * 0.4 + pos.y * 0.5 + aRand);
+  float ca = cos(angle), sa = sin(angle);
+  pos.xz = mat2(ca, -sa, sa, ca) * pos.xz;
+
+  // 中频纵向波动
+  pos.y += uMid * 0.2 * sin(uTime * 1.2 + pos.x * 2.0 + aRand * 6.28);
+
+  // 鼠标交互
+  float mouseDist = 0.0;
+  if (uMouseActive > 0.5) {
+    vec3 mPos = vec3(uMouseXY * 3.0, 0.0);
+    mouseDist = 1.0 - clamp(length(pos.xy - mPos.xy) / 3.0, 0.0, 1.0);
+    pos.z += mouseDist * uBass * 0.6;
+  }
+
+  vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+  gl_PointSize = (300.0 / -mvPos.z) * (0.5 + uBass * 0.3 + uBeat * 0.2);
+  gl_Position = projectionMatrix * mvPos;
+
+  // 颜色
+  float hue = aRand + uTime * 0.015;
+  vec3 baseColor = 0.5 + 0.5 * cos(6.28318 * (hue + vec3(0.0, 0.33, 0.67)));
+  vec3 tint = mix(baseColor, uTintColor, uTintStrength * 0.3);
+  vColor = tint;
+  float energy = uBass * 0.5 + uBeat * 0.3;
+  vBright = 0.6 + energy * 0.4 + mouseDist * 0.2;
+  vAlpha = 0.6 + uBass * 0.2 + uBeat * 0.2;
+}
+`;
+
+var fs = `
+precision highp float;
+uniform float uTime, uBeat, uBass, uTintStrength;
+uniform vec3 uTintColor;
+uniform float uHasCover;
+uniform sampler2D uCoverTex;
+uniform float uAlpha;
+varying vec3 vColor;
+varying float vBright, vAlpha;
+
+void main() {
+  vec2 uv = gl_PointCoord;
+  float d = distance(uv, vec2(0.5));
+  float alpha = smoothstep(0.5, 0.08, d);
+  alpha *= vAlpha * uAlpha;
+
+  // 辉光边缘
+  float glow = 0.0;
+  if (uBeat > 0.3) {
+    glow = uBeat * 0.5 * smoothstep(0.5, 0.2, d) * (1.0 - smoothstep(0.0, 0.2, d));
+  }
+
+  // 封面纹理（可选）
+  vec3 color = vColor * vBright;
+  if (uHasCover > 0.5) {
+    vec3 coverColor = texture2D(uCoverTex, uv).rgb;
+    color = mix(color, coverColor, 0.35);
+  }
+
+  color += glow * uTintColor;
+
+  gl_FragColor = vec4(color, alpha * 0.85);
+}
+`;
+
+var geo = buildParticleGeo(PARTICLE_COUNT);
+var mat = new THREE.ShaderMaterial({
+  uniforms: uniforms,
+  vertexShader: vs,
+  fragmentShader: fs,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+});
+var particles = new THREE.Points(geo, mat);
+scene.add(particles);
+
+// ---- 浮动粒子 ----
+function buildFloatParticles() {
+  var count = FLOAT_PARTICLE_COUNT;
+  var positions = new Float32Array(count * 3);
+  var colors = new Float32Array(count * 3);
+  var rand = new Float32Array(count);
+  for (var i = 0; i < count; i++) {
+    positions[i*3]   = (Math.random() - 0.5) * 14;
+    positions[i*3+1] = (Math.random() - 0.5) * 8;
+    positions[i*3+2] = (Math.random() - 0.5) * 6 - 2;
+    colors[i*3]   = 0.6 + Math.random() * 0.4;
+    colors[i*3+1] = 0.8 + Math.random() * 0.2;
+    colors[i*3+2] = 0.9 + Math.random() * 0.1;
+    rand[i] = Math.random();
+  }
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute('aRand', new THREE.BufferAttribute(rand, 1));
+  return geo;
+}
+
+var fvs = `
+precision highp float;
+uniform float uTime, uBass, uMid, uBeat;
+attribute vec3 aColor;
+attribute float aRand;
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  vec3 pos = position;
+  pos.y += sin(uTime * 0.3 + position.x * 0.5 + aRand * 6.28) * 0.3;
+  pos.x += cos(uTime * 0.2 + position.z * 0.3 + aRand * 6.28) * 0.2;
+  float pulse = 1.0 + uBeat * 0.15;
+  pos *= pulse;
+  vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+  gl_PointSize = (120.0 / -mvPos.z) * (0.5 + uBass * 0.2);
+  gl_Position = projectionMatrix * mvPos;
+  float bright = 0.5 + uBass * 0.3 + uBeat * 0.2;
+  vColor = aColor * bright;
+  vAlpha = 0.3 + uMid * 0.15;
+}
+`;
+var ffs = `
+precision highp float;
+uniform float uAlpha;
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  float d = distance(gl_PointCoord, vec2(0.5));
+  float a = smoothstep(0.5, 0.0, d) * vAlpha * uAlpha;
+  gl_FragColor = vec4(vColor, a * 0.4);
+}
+`;
+
+var fgeo = buildFloatParticles();
+var fmat = new THREE.ShaderMaterial({
+  uniforms: uniforms,
+  vertexShader: fvs,
+  fragmentShader: ffs,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+});
+var floatGroup = new THREE.Points(fgeo, fmat);
+scene.add(floatGroup);
+
+// ---- 封面纹理加载 ----
+function loadCoverTexture(url) {
+  if (!url) { uniforms.uHasCover.value = 0; return; }
+  var img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = function() {
+    coverTex.image = img;
+    coverTex.needsUpdate = true;
+    uniforms.uHasCover.value = 1;
+  };
+  img.onerror = function() { uniforms.uHasCover.value = 0; };
+  img.src = url;
+}
+
+// ---- 窗口自适应 ----
+function onResize() {
+  var w = innerWidth, h = innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+}
+window.addEventListener('resize', onResize);
+
+// ---- 动画循环 ----
+function animate() {
+  requestAnimationFrame(animate);
+
+  var t = performance.now() * 0.001;
+
+  // 淡入
+  if (uniforms.uAlpha.value < 1) {
+    uniforms.uAlpha.value = Math.min(1, uniforms.uAlpha.value + 0.008);
+  }
+
+  // 同步状态
+  if (!hasWallpaperAPI || !weAudioBuffer.length) {
+    // 软衰减
+    wpState.bass *= 0.92;
+    wpState.mid *= 0.90;
+    wpState.treble *= 0.88;
+    wpState.beat *= 0.85;
+    wpState.energy *= 0.92;
+  }
+
+  uniforms.uTime.value = t;
+  uniforms.uBass.value = wpState.bass;
+  uniforms.uMid.value = wpState.mid;
+  uniforms.uTreble.value = wpState.treble;
+  uniforms.uBeat.value = wpState.beat;
+  uniforms.uEnergy.value = wpState.energy;
+
+  // 色调 - 软过渡
+  var targetColor = new THREE.Color(wpState.tintColor);
+  uniforms.uTintColor.value.lerp(targetColor, 0.04);
+
+  renderer.render(scene, camera);
+}
+
+// ---- 辅助 ----
+function escHtml(s) {
+  var d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+// ---- 初始化 ----
+initWallpaperEngineAPI();
+channel.postMessage({ type: 'ping' });
+animate();
+
+console.log('[Wallpaper] 壁纸页面已加载');
+console.log('[Wallpaper] WE API:', hasWallpaperAPI ? '可用' : '不可用');
+</script>
+</body>
+</html>
