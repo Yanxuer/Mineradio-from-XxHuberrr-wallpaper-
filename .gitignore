@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.qq-cookie
+updates/
+.beatmaps/
+.DS_Store
+Thumbs.db
+*.log
